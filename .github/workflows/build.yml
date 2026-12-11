@@ -1,0 +1,91 @@
+
+name: Build Gyroflow Toolbox
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Check build environment
+        run: |
+          uname -m
+          xcodebuild -version
+          xcode-select -p
+          df -h
+          find Source -name "*.xcodeproj"
+          ls -la Scripts
+
+      - name: Install Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+          cargo --version
+
+      - name: Check FxPlug SDK
+        run: |
+          if [ -d /Library/Developer/SDKs/FxPlug.sdk ]; then
+            echo "FxPlug SDK found"
+          elif [ -f ci/FxPlug.pkg ]; then
+            sudo installer -pkg ci/FxPlug.pkg -target /
+          else
+            echo "::error::Apple FxPlug SDK is missing"
+            exit 1
+          fi
+
+      - name: Build Gyroflow Rust library
+        working-directory: Source/Frameworks/gyroflow
+        run: |
+          cargo build --release
+          mkdir -p binary
+          cp target/release/libgyroflow_toolbox.dylib binary/
+
+      - name: Find Xcode project
+        run: |
+          PROJECT=$(find Source -name "*.xcodeproj" -print -quit)
+          test -n "$PROJECT"
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+          xcodebuild -project "$PROJECT" -list
+
+      - name: Build application
+        run: |
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "Gyroflow Toolbox" \
+            -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/build" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+      - name: Package application
+        run: |
+          APP=$(find "$RUNNER_TEMP/build/Build/Products/Release" \
+            -maxdepth 1 -name "*.app" -print -quit)
+          test -n "$APP"
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$APP" GyroflowToolbox-arm64.zip
+
+      - name: Upload application
+        uses: actions/upload-artifact@v4
+        with:
+          name: GyroflowToolbox-arm64
+          path: GyroflowToolbox-arm64.zip
