@@ -18,74 +18,127 @@ jobs:
         with:
           submodules: recursive
           lfs: true
+          persist-credentials: false
 
-      - name: Check build environment
+      - name: Check environment
         run: |
           uname -m
           xcodebuild -version
-          xcode-select -p
           df -h
-          find Source -name "*.xcodeproj"
-          ls -la Scripts
 
       - name: Install Rust
         run: |
-          rustup update stable
           rustup default stable
           rustup target add aarch64-apple-darwin
           cargo --version
 
-      - name: Check FxPlug SDK
+      - name: Restore FxPlug SDK
+        env:
+          GH_TOKEN: ${{ secrets.SDK_TOKEN }}
         run: |
-          if [ -d /Library/Developer/SDKs/FxPlug.sdk ]; then
-            echo "FxPlug SDK found"
-          elif [ -f ci/FxPlug.pkg ]; then
-            sudo installer -pkg ci/FxPlug.pkg -target /
-          else
-            echo "::error::Apple FxPlug SDK is missing"
-            exit 1
-          fi
+          gh release download sdk \
+            --repo kenhkgcan/FxPlug-SDK \
+            --pattern 'FxPlug-SDK.tar.gz' \
+            --dir "$RUNNER_TEMP"
 
-      - name: Build Gyroflow Rust library
-        working-directory: Source/Frameworks/gyroflow
-        run: |
-          cargo build --release
-          mkdir -p binary
-          cp target/release/libgyroflow_toolbox.dylib binary/
+          sudo mkdir -p /Library/Developer
 
-      - name: Find Xcode project
-        run: |
-          PROJECT=$(find Source -name "*.xcodeproj" -print -quit)
-          test -n "$PROJECT"
-          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
-          xcodebuild -project "$PROJECT" -list
+          sudo tar -xzf \
+            "$RUNNER_TEMP/FxPlug-SDK.tar.gz" \
+            -C /Library/Developer
 
-      - name: Build application
+          test -d /Library/Developer/SDKs/FxPlug.sdk
+          test -d /Library/Developer/Frameworks/FxPlug.framework
+          test -d /Library/Developer/Frameworks/PluginManager.framework
+
+          rm "$RUNNER_TEMP/FxPlug-SDK.tar.gz"
+
+          echo "FxPlug SDK restored successfully"
+
+      - name: Inspect Xcode project
         run: |
           xcodebuild \
-            -project "$PROJECT" \
-            -scheme "Gyroflow Toolbox" \
+            -project Source/Gyroflow.xcodeproj \
+            -list
+
+      - name: Build Gyroflow Toolbox
+        run: |
+          xcodebuild \
+            -project Source/Gyroflow.xcodeproj \
+            -target "Wrapper Application" \
             -configuration Release \
-            -derivedDataPath "$RUNNER_TEMP/build" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="-" \
+            GYROFLOW_ARCHS=arm64 \
+            CARGO="$(command -v cargo)" \
+            FXPLUG_DEVELOPER_DIR=/Library/Developer \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/products" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
             DEVELOPMENT_TEAM="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
             build
+
+      - name: Sign application
+        run: |
+          APP="$RUNNER_TEMP/products/Gyroflow Toolbox.app"
+          test -d "$APP"
+
+          PLUGIN=$(find "$APP" \
+            -name "*.pluginkit" -print -quit)
+
+          test -n "$PLUGIN"
+
+          while IFS= read -r -d '' ITEM; do
+            codesign --force --sign - "$ITEM"
+          done < <(
+            find "$PLUGIN" \
+              -type f -name "*.dylib" -print0
+          )
+
+          while IFS= read -r -d '' ITEM; do
+            codesign --force --sign - "$ITEM"
+          done < <(
+            find "$PLUGIN" \
+              -type d -name "*.framework" -print0
+          )
+
+          codesign --force --sign - \
+            --entitlements \
+            "Source/Gyroflow/Plugin/SandboxEntitlements.entitlements" \
+            "$PLUGIN"
+
+          codesign --force --sign - \
+            --entitlements \
+            "Source/Gyroflow/Wrapper Application/SandboxEntitlements.entitlements" \
+            "$APP"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Package application
         run: |
-          APP=$(find "$RUNNER_TEMP/build/Build/Products/Release" \
-            -maxdepth 1 -name "*.app" -print -quit)
-          test -n "$APP"
-          codesign --verify --deep --strict "$APP"
           ditto -c -k --sequesterRsrc --keepParent \
-            "$APP" GyroflowToolbox-arm64.zip
+            "$RUNNER_TEMP/products/Gyroflow Toolbox.app" \
+            "$RUNNER_TEMP/GyroflowToolbox.zip"
+
+      - name: Encrypt build artifact
+        env:
+          BUILD_PASSWORD: ${{ secrets.BUILD_PASSWORD }}
+        run: |
+          test -n "$BUILD_PASSWORD"
+
+          command -v 7zz >/dev/null || brew install sevenzip
+
+          cd "$RUNNER_TEMP"
+
+          7zz a -t7z -mhe=on \
+            "-p$BUILD_PASSWORD" \
+            GyroflowToolbox-arm64.7z \
+            GyroflowToolbox.zip
 
       - name: Upload application
         uses: actions/upload-artifact@v4
         with:
           name: GyroflowToolbox-arm64
-          path: GyroflowToolbox-arm64.zip
+          path: ${{ runner.temp }}/GyroflowToolbox-arm64.7z
+          retention-days: 1
